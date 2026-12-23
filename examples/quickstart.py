@@ -13,7 +13,7 @@ from remory.models.load import is_glm, resolve_checkpoint, resolve_actor
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8421")
-    parser.add_argument("--remory-checkpoint", "--checkpoint", dest="checkpoint", default="mocoV3/Qwen3.8-27B-REMORY-1.9B")
+    parser.add_argument("--remory-checkpoint", "--checkpoint", dest="checkpoint", default="fudan-generative-ai/Qwen3.8-27B-REMORY-1.9B")
     parser.add_argument("--model-path", "--actor", dest="actor", help="same actor model ID or local snapshot used by the server")
     parser.add_argument("--write-input", type=Path, help="also save the tokenized input for the Codex example")
     args = parser.parse_args()

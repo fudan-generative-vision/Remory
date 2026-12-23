@@ -9,7 +9,7 @@ def main():
     parser = argparse.ArgumentParser(description="Serve compaction with residual memory")
     parser.add_argument("command", choices=["serve", "doctor"])
     parser.add_argument("--backend", choices=["sglang", "transformers"], default="sglang")
-    parser.add_argument("--checkpoint", default="mocoV3/Qwen3.8-27B-REMORY-1.9B")
+    parser.add_argument("--checkpoint", default="fudan-generative-ai/Qwen3.8-27B-REMORY-1.9B")
     parser.add_argument("--actor", help="optional local actor snapshot")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--gpu", type=int, default=0, help="SGLang GPU index in CUDA_VISIBLE_DEVICES")
@@ -44,6 +44,7 @@ def main():
         import uvicorn
         from .server import create_app
         engine = Remory(backend, MemoryStore(args.store))
+        engine.model_config = backend.model_config
         uvicorn.run(create_app(engine), host=args.host, port=args.port)
     finally:
         if hasattr(backend, "close"):

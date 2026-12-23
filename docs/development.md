@@ -13,14 +13,17 @@ Actions configuration is in [ci-tests.yml](ci-tests.yml).
 ## Inference code
 
 [`engine.py`](../src/remory/engine.py) implements compaction and generation.
-[`pyramid.py`](../src/remory/pyramid.py) keeps memory within the slot budget, and
+Qwen step 1387 uses [`summary_concat.py`](../src/remory/models/summary_concat.py)
+to map final causal states to one embedding per summary token.
+[`pyramid.py`](../src/remory/pyramid.py) handles legacy block compression.
+
 [`store.py`](../src/remory/store.py) persists immutable checkpoints in SQLite.
 
 [`launch_server.py`](../src/remory/launch_server.py) parses launch options and
 configures the installed CUDA toolchain before importing SGLang.
 [`sglang_server.py`](../src/remory/sglang_server.py) extends SGLang's native HTTP
 server. Normal answers, summaries, and residual encoding use `/generate`.
-The Qwen [hook](../src/remory/backends/sglang_hook.py) captures decoder outputs
+The Qwen [hook](../src/remory/backends/sglang_hook.py) reads final normalized states
 with a complete prefill and returns packed memory rows. It disables shared
 prefix caching and uses one active request.
 The GLM [hook](../src/remory/backends/glm_hook.py) captures mHC attention inputs

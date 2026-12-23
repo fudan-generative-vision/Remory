@@ -83,7 +83,10 @@ Response:
 ```
 
 Save the handle with the summary before replacing the old history. `receipt`
-records token counts, source hashes, memory size, and compression depths.
+records token counts, source hashes and memory size. For Qwen step 1387,
+`soft_tokens` equals `summary_tokens`. The `memory_tokens` count includes
+the summary body, residual rows and framing. It excludes the preserved prefix.
+The placeholder IDs at residual positions require the saved embedding overrides.
 
 For subsequent compactions, set `previous` to the old handle, keep the prefix
 identical, and send only newly removed history. Qwen re-encodes the previous

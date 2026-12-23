@@ -1,7 +1,11 @@
-# Training Qwen3.8-27B + REMORY-1.9B
+# Original two-stage Qwen3.8-27B training
+
+For step 1387 and later summary-concat checkpoints use the
+[forward KL objective](../src/remory/online/writeback.py) and the
+[online training guide](../integrations/codex/online-training.md).
 
 This directory contains the Stage I and Stage II trainers used for the released
-[Qwen memory checkpoint](https://huggingface.co/mocoV3/Qwen3.8-27B-REMORY-1.9B),
+[Qwen memory checkpoint](https://huggingface.co/fudan-generative-ai/Qwen3.8-27B-REMORY-1.9B/tree/f24de2ac3996da36678cd5d196a7dc0dbbc3aa34),
 their local dependencies, portable configuration helpers, and
 [readable data examples](examples). **Only Qwen3.8-27B training is covered.**
 Both stages freeze Qwen and train only the memory network; there is no target LoRA.

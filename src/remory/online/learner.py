@@ -68,19 +68,25 @@ def main(run):
     _, deployment = resolve_checkpoint(str(initial))
     torch.manual_seed(20261015)
     random.seed(20261015)
+    concat = deployment.get("schema") == "remory_summary_concat_v1"
+    options = {} if concat else {"target_layer_ids": deployment["compressor"]["target_layer_ids"]}
     target = FrozenQwen38MultimodalTarget(load_qwen38_multimodal_model(cfg['target'], dtype=torch.bfloat16,
         attn_implementation='sdpa', device_map={'': device}),
-        target_layer_ids=deployment['compressor']['target_layer_ids'], gradient_checkpointing=True)
+        gradient_checkpointing=True, **options)
     model, _ = load_compressor(str(initial), device=device, dtype=torch.float32)
     model.requires_grad_(True).train()
     model.gradient_checkpointing = True
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg['learning_rate'], weight_decay=.01)
-    weighting = deployment.get('position_weighting', {})
-    objective = FrontierObjective(target, model, deployment['summary_contract'],
-        memory_budget=deployment['residual']['memory_budget'], feature_residency='cpu',
-        node_batch_size=2, projection_tokens=128, offload_after_tokens=16384,
-        reader_checkpoint_after_tokens=16384,
-        **{key: weighting[key] for key in ('alpha', 'tau', 'power') if key in weighting})
+    if concat:
+        from .writeback import WritebackObjective
+        objective = WritebackObjective(target, model, deployment['summary_contract'])
+    else:
+        weighting = deployment.get('position_weighting', {})
+        objective = FrontierObjective(target, model, deployment['summary_contract'],
+            memory_budget=deployment['residual']['memory_budget'], feature_residency='cpu',
+            node_batch_size=2, projection_tokens=128, offload_after_tokens=16384,
+            reader_checkpoint_after_tokens=16384,
+            **{key: weighting[key] for key in ('alpha', 'tau', 'power') if key in weighting})
     from torch.utils.tensorboard import SummaryWriter
     writer = SummaryWriter(str(root / 'tensorboard' / run.name)) if rank == 0 else None
     stop = False

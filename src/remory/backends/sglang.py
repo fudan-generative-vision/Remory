@@ -53,7 +53,7 @@ class SGLangBackend:
             raise
 
     @classmethod
-    def from_pretrained(cls, checkpoint="mocoV3/Qwen3.8-27B-REMORY-1.9B", *, actor_path=None, **kwargs):
+    def from_pretrained(cls, checkpoint="fudan-generative-ai/Qwen3.8-27B-REMORY-1.9B", *, actor_path=None, **kwargs):
         from ..models.load import resolve_checkpoint, resolve_actor
         path, config = resolve_checkpoint(checkpoint)
         return cls(config, path, resolve_actor(config, actor_path), **kwargs)
@@ -124,6 +124,8 @@ class SGLangBackend:
         rows = end-start if operation == "summary" else (
             (end-start+self.contract.block_tokens-1)//self.contract.block_tokens
             * (self.contract.block_tokens//self.contract.ratio))
+        if operation == "writeback":
+            rows = len(summary)
         if memory.shape != (rows, self.contract.hidden_size) or not np.isfinite(memory).all():
             raise RuntimeError(f"worker returned incomplete or nonfinite {operation} memory: "
                                f"shape {memory.shape}, expected {(rows, self.contract.hidden_size)}")

@@ -7,6 +7,26 @@ Qwen3.8-27B and GLM-5.3-Flash share one installation and SGLang revision:
 The context window defaults to the model maximum: 256K for Qwen and 1M for GLM.
 The Transformers reference backend supports Qwen.
 
+## Qwen step 1387
+
+The Qwen default resolves to [revision 118b8523](https://huggingface.co/fudan-generative-ai/Qwen3.8-27B-REMORY-1.9B/tree/118b85230b4dc0bcf9c86ec87eaf6cb59448351f).
+The previous `mocoV3` repository name uses the same pin. The release contains
+only REMORY parameters. Use the official Qwen3.8-27B reader specified in
+`config.json`. A local checkpoint directory must contain `config.json`,
+`manifest.json` and `model.safetensors`.
+
+Update the runtime and checkpoint together. Start a new session with a fresh
+store when moving from the older 1:16 architecture. Keep the old store and
+pinned runtime for earlier handles. For an explicit older snapshot, point
+`--remory-checkpoint` at its local directory. GLM keeps its own pinned weights.
+
+For a summary of S body tokens, reserve 2S positions plus framing tokens.
+The 256-query chunk size bounds temporary attention work. Each query still
+sees every history state. The r-codex summary writer limits new output to at
+most 4,608 tokens and reserves space for the next response.
+
+### Legacy pool
+
 The separately packaged [online-250 serving pool](../serving/server-memory/docs/h20-public-deployment.md)
 contains the legacy residual protocol adapter, authenticated local/remote admission,
 and the production SGLang overlay used by existing r-codex sessions. It has its own
@@ -82,7 +102,7 @@ describes enabling `/remory train` and `/remory load`.
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 python -m remory.launch_server \
     --model-path Qwen/Qwen3.8-27B \
-    --remory-checkpoint mocoV3/Qwen3.8-27B-REMORY-1.9B \
+    --remory-checkpoint fudan-generative-ai/Qwen3.8-27B-REMORY-1.9B \
     --tp 2 \
     --host 127.0.0.1 --port 8421
 ```
@@ -193,6 +213,8 @@ remory serve --backend transformers --device cuda:0 --store remory.sqlite
 ```
 
 Both Qwen backends use the same compaction engine and verify checkpoint checksums.
+Use SGLang for constrained summary decoding. The Transformers reference
+backend checks the completed JSON against the checkpoint schema after decoding.
 See [development](development.md) for the SGLang hooks and backend interface.
 
 ### Reference-only remote memory

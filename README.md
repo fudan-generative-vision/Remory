@@ -14,6 +14,11 @@ it, helping the frozen model continue its work across compactions.
 
 ## News
 
+- **2026-12-23** — The default Qwen runtime now uses
+  [REMORY step 1387](https://huggingface.co/fudan-generative-ai/Qwen3.8-27B-REMORY-1.9B/tree/118b85230b4dc0bcf9c86ec87eaf6cb59448351f).
+  Each summary token contributes one residual embedding. The reader stays frozen.
+  [Upgrade instructions](docs/deployment.md#qwen-step-1387).
+
 - **2026-11-09** — **Shared inference with server-owned memory:** local block
   batching, TP-parallel residual encoding, and a mixed local/H20 pool. Remote
   soft tokens stay on the inference host; compact and resume exchange references.
@@ -35,13 +40,30 @@ https://github.com/user-attachments/assets/b83e4d92-2b32-4f7c-9a8e-cb7e44078955
 
 <sub>Music: <a href="https://www.scottbuckley.com.au/library/electric-dreams/">Electric Dreams</a> by Scott Buckley · <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a> · <a href="NOTICES.md#video-credits">Credits</a></sub>
 
-![Remory: summary-conditioned residual memory alongside standard Codex compaction, with training curves from the paper.](assets/remory.png)
+## How Qwen remembers a conversation
+
+The frozen reader encodes the full history and the summary in separate causal
+passes with the same system and tools prefix. The [memory module](src/remory/models/summary_concat.py)
+uses the summary states as queries for five cross-attention reads over the
+history. A summary of *S* tokens gives *S* residual rows, each 5,120 values wide.
+The reader receives the summary followed by those rows in a single message.
+
+```text
+history states   [B, H, 5120] ─┐
+                               ├─ REMORY ── residual embeddings [B, S, 5120]
+summary states   [B, S, 5120] ─┘
+
+next input    prefix | summary opening | summary | residuals | closing | new turns
+```
+
+At the next compaction, the history includes the restored rows and new turns.
+The runtime writes a fresh set of rows conditioned on the new summary.
 
 ## Models
 
 | Base model | Memory checkpoint | Deployment |
 | --- | --- | --- |
-| Qwen3.8-27B | [Qwen3.8-27B-REMORY-1.9B](https://huggingface.co/mocoV3/Qwen3.8-27B-REMORY-1.9B) | [SGLang](docs/deployment.md#launch), [Transformers](docs/deployment.md#transformers) |
+| Qwen3.8-27B | [Qwen3.8-27B-REMORY-1.9B](https://huggingface.co/fudan-generative-ai/Qwen3.8-27B-REMORY-1.9B) | [SGLang](docs/deployment.md#launch), [Transformers](docs/deployment.md#transformers) |
 | GLM-5.3-Flash | [GLM-5.3-Flash-REMORY-1.24B](https://huggingface.co/mocoV3/GLM-5.3-Flash-REMORY-1.24B) | [SGLang](docs/deployment.md#glm-53-flash) |
 
 The GLM release is the 1.24B checkpoint used in local evaluations, distinct from
@@ -71,7 +93,7 @@ Remory hook, and CUDA compiler components.
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 python -m remory.launch_server \
   --model-path Qwen/Qwen3.8-27B \
-  --remory-checkpoint mocoV3/Qwen3.8-27B-REMORY-1.9B \
+  --remory-checkpoint fudan-generative-ai/Qwen3.8-27B-REMORY-1.9B \
   --tp 2 \
   --host 127.0.0.1 \
   --port 8421
@@ -161,13 +183,17 @@ See the [API reference](docs/api.md) for native SGLang requests with memory.
 
 ## Training
 
-The [Qwen3.8-27B training guide](training) includes the Stage I reconstruction
-trainer, Stage II summary-conditioned residual-memory trainer, four-GPU launch
-commands, and checkpoint/resume instructions. Both stages freeze Qwen and train
-only the memory network. [Synthetic JSONL examples](training/examples) show the
-document and history/summary/continuation formats, with CPU preparation commands.
+The [current Qwen objective](src/remory/online/writeback.py) freezes the
+reader and trains only REMORY. The raw reader first generates an action.
+During training both contexts condition on that same action with causal
+teacher forcing. The loss is full-vocabulary forward KL from the raw
+distribution to the compact distribution, averaged over action tokens.
+See [online training](integrations/codex/online-training.md) for setup.
 
-## Results
+The [original two-stage recipe](training) and its
+[architecture figure](assets/remory.png) remain available for legacy checkpoints.
+
+## Results from the paper
 
 ![BrowseComp and Terminal-Bench 2.1 scores for Qwen3.8-27B and GLM-5.3-Flash, with and without residual memory.](assets/benchmarks.png)
 
@@ -181,7 +207,7 @@ protocols. Full results and settings are in the [paper](https://arxiv.org/pdf/26
 
 ## Acknowledgements
 
-The Qwen memory network builds on [DFlash](https://github.com/z-lab/dflash)
+The original Qwen memory network builds on [DFlash](https://github.com/z-lab/dflash)
 and [SpecForge](https://github.com/sgl-project/SpecForge).
 Inference uses [SGLang](https://github.com/sgl-project/sglang)
 and [Transformers](https://github.com/huggingface/transformers).

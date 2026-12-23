@@ -116,11 +116,17 @@ contexts, and manual compaction after a completed assistant answer are excluded.
 Automatic compaction before the next assistant step supplies the normal samples.
 
 The trainer generates a hypothetical continuation from that original frontier
-using the serving model. It records the tokens; it **does not execute the
-generated tool calls**. Incomplete continuations are excluded. It then minimizes
-full-vocabulary reverse KL between the frozen reader with summary + residual
-memory and the frozen reader with the original frontier. Teacher continuation
-tokens are never part of the encoder's source history.
+using the serving model. It records the tokens without executing generated
+tool calls. Incomplete continuations are excluded.
+
+With the step 1387 architecture, the [learner](../../src/remory/online/writeback.py)
+aligns both readers to the recorded action under teacher forcing. The two
+passes share one frozen Qwen model. At each action position the loss is
+`KL(p_raw || p_compact)` over the full vocabulary. Only the memory module
+receives parameter gradients. The history states end before the action opening.
+A student input places the residual rows between the summary body and its closing
+tokens. Older pyramid checkpoints retain their original reverse KL objective.
+Use a separate training directory for each architecture.
 
 Sessions using the same pool share accepted samples. The default waits for two
 samples, uses learning rate `1e-6`, and saves every 10 steps and at a clean stop.

@@ -83,6 +83,8 @@ class Remory:
                       if source.memory is not None else child.embeddings)
             source = Prepared(lead + (c.placeholder_id,) * len(positions) + c.memory_after,
                 source.memory_positions + positions, memory, source.slot_depths + child.slot_depths)
+        if c.summary_concat:
+            return self._writeback(owner, prefix, source, summary_ids, previous, branches)
         summary_start = len(prefix) + len(c.summary_before)
         summary_source = Prepared(prefix + c.summary_before + summary_ids + c.summary_after)
         self._check_length(max(len(source.input_ids), len(summary_source.input_ids),
@@ -132,6 +134,31 @@ class Remory:
         return self.store.put(owner=owner, identity=c.identity, prefix_ids=prefix,
                               summary_ids=summary_ids, embeddings=memory,
                               slot_depths=slot_depths, receipt=receipt)
+
+    def _writeback(self, owner, prefix, source, summary_ids, previous, branches):
+        """Read the complete causal history once. Insert R immediately after S."""
+        c = self.contract
+        n = len(summary_ids)
+        if n > c.memory_budget:
+            raise ValueError("summary exceeds checkpoint limit; retain original history")
+        before = prefix + c.summary_before
+        summary_prompt = Prepared(before + summary_ids)
+        restored = len(summary_prompt.input_ids) + n + len(c.memory_after)
+        self._check_length(max(len(source.input_ids), restored))
+        queries = self._matrix(self.backend.encode(
+            summary_prompt, start=len(before), end=len(before) + n, operation="summary"), n)
+        rows = self._matrix(self.backend.encode(
+            source, start=len(prefix), end=len(source.input_ids),
+            operation="writeback", summary=queries), n)
+        receipt = dict(schema="remory.summary_concat.compaction.v1",
+                       source_tokens=len(source.input_ids) - len(prefix),
+                       summary_tokens=n, soft_tokens=n, memory_tokens=restored - len(prefix),
+                       prefix_sha256=digest(prefix), summary_sha256=digest(summary_ids),
+                       history_sha256=digest(source.input_ids), previous=previous,
+                       branches=list(branches), source_memory_slots=len(source.memory_positions))
+        return self.store.put(owner=owner, identity=c.identity, prefix_ids=prefix,
+                              summary_ids=summary_ids, embeddings=rows,
+                              slot_depths=(1,) * n, receipt=receipt)
 
     def generate(self, *, owner: str, max_new_tokens: int, handle: str | None = None,
                  continuation_ids=(), input_ids=None, sampling=None):

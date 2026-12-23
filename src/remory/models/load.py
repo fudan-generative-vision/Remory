@@ -9,8 +9,9 @@ from safetensors.torch import load_file
 from .compressor import SummaryResidualCompressor
 from .layers import build_qwen36_27b_dflash_config
 
-WEIGHTS = "mocoV3/Qwen3.8-27B-REMORY-1.9B"
-REVISION = "f24de2ac3996da36678cd5d196a7dc0dbbc3aa34"
+WEIGHTS = "fudan-generative-ai/Qwen3.8-27B-REMORY-1.9B"
+QWEN_ALIAS = "mocoV3/Qwen3.8-27B-REMORY-1.9B"
+REVISION = "118b85230b4dc0bcf9c86ec87eaf6cb59448351f"
 GLM_WEIGHTS = "mocoV3/GLM-5.3-Flash-REMORY-1.24B"
 GLM_REVISION = "532390e5b72f5eddf7edec60afa26138aff009ef"
 
@@ -23,7 +24,7 @@ def resolve_checkpoint(checkpoint: str = WEIGHTS, *, revision=None):
     path = Path(checkpoint)
     if not path.is_dir():
         from huggingface_hub import snapshot_download
-        revision = revision or {WEIGHTS: REVISION, GLM_WEIGHTS: GLM_REVISION}.get(checkpoint)
+        revision = revision or {WEIGHTS: REVISION, QWEN_ALIAS: REVISION, GLM_WEIGHTS: GLM_REVISION}.get(checkpoint)
         path = Path(snapshot_download(checkpoint, revision=revision,
                                      allow_patterns=["config.json", "manifest.json", "model.safetensors"]))
     config = json.loads((path / "config.json").read_text())
@@ -54,6 +55,11 @@ def load_compressor(checkpoint: str = WEIGHTS, *, revision=None, device="cpu", d
     if checksum != manifest["safetensors_sha256"]:
         raise ValueError("checkpoint weights checksum mismatch")
     c = config["compressor"]
+    if config.get("schema") == "remory_summary_concat_v1":
+        from .summary_concat import build_writeback
+        model = build_writeback(config)
+        model.load_state_dict(load_file(str(path / "model.safetensors")), strict=True, assign=True)
+        return model.to(device=device, dtype=dtype or torch.float32).requires_grad_(False).eval(), config
     if is_glm(config):
         expected = {"target_hidden_size": 4096, "hidden_size": 4096, "compression_ratio": 16,
                     "num_hidden_layers": 6, "target_layer_ids": [0, 11, 22, 33, 44],

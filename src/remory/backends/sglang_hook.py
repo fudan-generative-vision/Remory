@@ -54,14 +54,16 @@ def validate_payload(payload, tokens, width, *, block=1024, max_depth=8):
         from ..online.common import version_id
         version_id(payload["encoder_version"])
     op, start, end = (payload.get(k) for k in ("operation", "start", "end"))
-    if op not in {"summary", "leaves", "recursive_leaves", "parent"}:
+    if op not in {"summary", "writeback", "leaves", "recursive_leaves", "parent"}:
         raise ValueError("invalid encode operation")
     if any(type(n) is not int for n in (start, end)) or not 0 <= start < end <= tokens:
         raise ValueError("invalid source span")
     depth = payload.get("depth", 0)
     if type(depth) is not int or not 0 <= depth < max_depth:
         raise ValueError("invalid memory depth")
-    if op in {"summary", "leaves", "recursive_leaves"} and depth != 0:
+    if op == "writeback" and (payload.get("block_depths") or any(i < start for i in positions)):
+        raise ValueError("writeback expects a full history with an unmodified prefix")
+    if op in {"summary", "writeback", "leaves", "recursive_leaves"} and depth != 0:
         raise ValueError("raw source requires depth zero")
     if op != "summary":
         summary = np.asarray(payload.get("summary"), dtype=np.float32)
@@ -106,11 +108,15 @@ class ResidualHook:
             self.base_version = checkpoint(self.checkpoint)["id"]
             self.active_version = self.base_version
         self.width = config["compressor"]["target_hidden_size"]
-        self.block = config["residual"]["block_tokens"]
-        self.ratio = config["residual"]["compression_ratio"]
+        self.concat = config.get("schema") == "remory_summary_concat_v1"
+        if self.concat:
+            self.block, self.ratio = 1, 1
+        else:
+            self.block = config["residual"]["block_tokens"]
+            self.ratio = config["residual"]["compression_ratio"]
         if embedding.shape[1] != self.width:
             raise ValueError("actor and memory hidden dimensions differ")
-        self.layers = tuple(self.compressor.target_layer_ids)
+        self.layers = () if self.concat else tuple(self.compressor.target_layer_ids)
         if any(i >= len(self.backbone.layers) - 1 for i in self.layers):
             raise ValueError("memory requires interior decoder output layers")
         # ModelRunner calls model.forward directly, bypassing Module.__call__.
@@ -146,7 +152,10 @@ class ResidualHook:
             raise RuntimeError("Remory requires a complete prefill without prefix reuse")
         payload = params[0][PARAM]
         validate_payload(payload, ids.numel(), self.width, block=self.block,
-                         max_depth=self.compressor.max_depth)
+                         max_depth=1 if self.concat else self.compressor.max_depth)
+        if payload["mode"] == "encode" and payload["operation"] != "summary":
+            if self.concat != (payload["operation"] == "writeback"):
+                raise ValueError("wrong encoding operation for checkpoint architecture")
         if payload["mode"] == "encode" and not batch.is_prefill_only:
             raise RuntimeError("encoding must be a prefill-only request")
         if payload["mode"] == "encode":
@@ -206,6 +215,13 @@ class ResidualHook:
             return output
         if p["operation"] == "summary":
             packed = args[1][p["start"]:p["end"]]
+        elif p["operation"] == "writeback":
+            # The logits processor receives final normalized causal hidden states.
+            raw = args[1][p["start"]:p["end"]]
+            queries = torch.as_tensor(p["summary"], dtype=raw.dtype, device=raw.device)
+            packed = self.compressor(queries[None], raw[None])[0]
+            if packed.shape != queries.shape:
+                raise RuntimeError("writeback must produce one row per summary token")
         else:
             if set(self.captured) != set(self.layers):
                 raise RuntimeError("actor did not expose all selected source layers")

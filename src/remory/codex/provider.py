@@ -14,6 +14,7 @@ import httpx
 from ..adapters.harness import ChatTemplate, GlmChatTemplate
 from ..client import Client
 from ..types import digest
+from . import handoff
 from .protocol import content_text, messages_from_wire, parse_output, sse, tools_from_wire
 
 
@@ -302,7 +303,7 @@ class Provider:
 
     def _compact(self, codec, prefix, messages, previous, tools, client, branches=(), *, online=False,
                  capture=False):
-        if not messages and previous is None:
+        if not messages and previous is None and not branches:
             raise ValueError('There is no history to compact')
         prefix_ids, history_ids = codec.split(prefix, messages)
         contract = self.config.get('summary_contract', {})
@@ -311,6 +312,18 @@ class Provider:
         if branches:
             summary_messages = messages + [{'role': 'user', 'content':
                 '[Completed sub-agent results]\n' + '\n\n'.join(b['summary'] for b in branches)}]
+        concat = self.config.get('schema') == 'remory_summary_concat_v1'
+        if concat:
+            # Only the writer omits reasoning. The encoder reads the full frontier.
+            summary_messages = [{k: v for k, v in m.items() if k != 'reasoning_content'}
+                                for m in summary_messages]
+            if suffix and contract.get('prompt') and contract.get('output_schema'):
+                template = self.tokenizer.decode(suffix, skip_special_tokens=False,
+                                                 clean_up_tokenization_spaces=False)
+                if template.count(contract['prompt']) != 1:
+                    raise ValueError('Cannot identify the summary prompt in the checkpoint template')
+                suffix = self.tokenizer.encode(template.replace(contract['prompt'], handoff.PROMPT),
+                                               add_special_tokens=False)
         if suffix:
             _, summary_history = codec.split(prefix, summary_messages)
             tail = summary_history + suffix
@@ -321,12 +334,20 @@ class Provider:
         kwargs = ({'handle': previous['handle'], 'continuation_ids': tail} if previous
                   else {'input_ids': prefix_ids + tail})
         sampling = {'temperature': 0}
-        if contract.get('output_schema'):
-            sampling['json_schema'] = json.dumps(contract['output_schema'])
-        result = client.generate(**kwargs,
-                                 max_new_tokens=min(contract.get('max_summary_tokens', 4096),
-                                                    self.max_new_tokens),
-                                 sampling=sampling)
+        schema = contract.get('output_schema')
+        if schema:
+            sampling['json_schema'] = json.dumps(handoff.writer_schema(schema) if concat else schema)
+        limit = min(contract.get('max_summary_tokens', 4096), self.max_new_tokens)
+        if concat:
+            sampling.update(temperature=0.25, repetition_penalty=1.03)
+            window = self.info['context_limit'] - len(prefix_ids)
+            restored = previous['receipt']['memory_tokens'] if previous else 0
+            frame = len(contract['student_summary_before_ids']) + len(contract['student_summary_after_ids'])
+            limit = min(limit, handoff.writer_limit(contract), window - restored - len(tail) - 1,
+                        (window - frame - self.max_new_tokens - 1) // 2)
+            if limit <= 0:
+                raise ValueError('No room for a summary and its residual rows. Retain original context.')
+        result = client.generate(**kwargs, max_new_tokens=limit, sampling=sampling)
         reason = result.get('meta_info', {}).get('finish_reason')
         reason = reason.get('type') if isinstance(reason, dict) else reason
         if reason != 'stop':
@@ -336,6 +357,9 @@ class Provider:
             summary = summary.removesuffix(end).rstrip()
         if not summary.strip():
             raise RuntimeError('Summary is empty; the original context is retained')
+        if concat and schema:
+            from jsonschema import validate
+            validate(json.loads(summary), schema)
         return self._encode_checkpoint(codec, prefix, messages, previous, tools, client,
             branches, summary, online=online, capture=capture), result
 

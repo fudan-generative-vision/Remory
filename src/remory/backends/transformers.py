@@ -6,6 +6,7 @@ long-context throughput of the optimized SGLang runtime.
 """
 from __future__ import annotations
 
+import json
 import threading
 import numpy as np
 import torch
@@ -25,13 +26,14 @@ class TransformersBackend:
         layers = getattr(self.backbone, "layers", ())
         # Last decoder output is normalized in HF's hidden_states convention;
         # published Remory uses interior layers only, so reject that ambiguity.
-        if any(i < 0 or i >= len(layers) - 1 for i in compressor.target_layer_ids):
+        if not contract.summary_concat and any(
+                i < 0 or i >= len(layers) - 1 for i in compressor.target_layer_ids):
             raise ValueError("reference backend requires interior decoder output layers")
         if actor.get_input_embeddings().weight.shape[1] != contract.hidden_size:
             raise ValueError("actor embedding width differs from compressor")
 
     @classmethod
-    def from_pretrained(cls, checkpoint="mocoV3/Qwen3.8-27B-REMORY-1.9B", *, actor_path=None,
+    def from_pretrained(cls, checkpoint="fudan-generative-ai/Qwen3.8-27B-REMORY-1.9B", *, actor_path=None,
                         device="cuda:0", context_limit=None):
         from transformers import AutoModelForImageTextToText, AutoTokenizer
         from ..models.load import is_glm, load_compressor, resolve_checkpoint
@@ -45,7 +47,9 @@ class TransformersBackend:
             actor_id, dtype=torch.bfloat16, device_map=device, trust_remote_code=False, **kwargs)
         tokenizer = AutoTokenizer.from_pretrained(actor_id, trust_remote_code=False, **kwargs)
         contract = Contract.from_config(config, identity=f"transformers:{actor_id}:{config.get('target_revision')}")
-        return cls(actor, compressor, tokenizer, contract, context_limit=context_limit)
+        backend = cls(actor, compressor, tokenizer, contract, context_limit=context_limit)
+        backend.model_config = config
+        return backend
 
     def _embed(self, source):
         layer = self.actor.get_input_embeddings()
@@ -59,13 +63,16 @@ class TransformersBackend:
         return embeds
 
     def encode(self, source, *, start, end, operation, summary=None, input_depth=0, block_depths=()):
-        if operation not in {"summary", "leaves", "recursive_leaves", "parent"}:
+        if self.contract.summary_concat:
+            if operation not in {"summary", "writeback"}:
+                raise ValueError("summary-concat expects final causal states")
+        elif operation not in {"summary", "leaves", "recursive_leaves", "parent"}:
             raise ValueError("unsupported residual operation")
         if not 0 <= start < end <= len(source.input_ids) <= self.context_limit:
             raise ValueError("invalid source span or context length")
         captured, hooks = {}, []
         with self.lock, torch.inference_mode():
-            if operation != "summary":
+            if operation not in {"summary", "writeback"}:
                 for index in self.compressor.target_layer_ids:
                     def capture(module, args, output, index=index):
                         value = output[0] if isinstance(output, tuple) else output
@@ -81,6 +88,12 @@ class TransformersBackend:
                     hook.remove()
             if operation == "summary":
                 return output.last_hidden_state[0, start:end].float().cpu().numpy()
+            if operation == "writeback":
+                if summary is None or not len(summary) or end != len(source.input_ids):
+                    raise ValueError("writeback requires the full history and summary")
+                raw = output.last_hidden_state[:, start:end]
+                queries = torch.as_tensor(summary, device=raw.device)[None]
+                return self.compressor(queries, raw)[0].float().cpu().numpy()
             del output, embeds
             if summary is None or not len(summary):
                 raise ValueError("residual encoding requires summary states")
@@ -102,11 +115,18 @@ class TransformersBackend:
             return np.concatenate(result)
 
     def generate(self, source, *, max_new_tokens, sampling=None):
-        if sampling and set(sampling) - {"temperature", "top_p", "top_k", "repetition_penalty"}:
+        params = dict(sampling or {})
+        schema = None
+        if self.contract.summary_concat and "json_schema" in params:
+            from ..codex.handoff import writer_schema
+            expected = self.model_config["summary_contract"]["output_schema"]
+            schema = json.loads(params.pop("json_schema"))
+            if schema not in (expected, writer_schema(expected)):
+                raise ValueError("reference backend supports the checkpoint summary schema only")
+        if set(params) - {"temperature", "top_p", "top_k", "repetition_penalty"}:
             raise ValueError("unsupported Transformers sampling options")
         if len(source.input_ids) + max_new_tokens > self.context_limit:
             raise ValueError("request exceeds context limit")
-        params = dict(sampling or {})
         temperature = params.pop("temperature", 0.0)
         if temperature < 0:
             raise ValueError("temperature must be nonnegative")
@@ -120,6 +140,12 @@ class TransformersBackend:
                 eos_token_id=self.contract.placeholder_id, pad_token_id=self.contract.placeholder_id,
                 use_cache=True, **params)
             ids = output[0].tolist()
-        return Generation(self.tokenizer.decode(ids, skip_special_tokens=False), ids,
+        stopped = bool(ids) and ids[-1] == self.contract.placeholder_id
+        text = self.tokenizer.decode(ids, skip_special_tokens=False)
+        if schema is not None and stopped:
+            from jsonschema import validate
+            text = self.tokenizer.decode(ids[:-1], skip_special_tokens=False).split("</think>")[-1].strip()
+            validate(json.loads(text), schema)
+        return Generation(text, ids,
                           {"prompt_tokens": len(source.input_ids), "completion_tokens": len(ids)},
-                          "stop" if ids and ids[-1] == self.contract.placeholder_id else "length")
+                          "stop" if stopped else "length")
