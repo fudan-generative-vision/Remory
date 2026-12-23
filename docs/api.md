@@ -83,16 +83,16 @@ Response:
 ```
 
 Save the handle with the summary before replacing the old history. `receipt`
-records token counts, source hashes and memory size. For Qwen step 1387,
+records token counts, source hashes and memory size. For Qwen step 1387 and GLM step 3343,
 `soft_tokens` equals `summary_tokens`. The `memory_tokens` count includes
 the summary body, residual rows and framing. It excludes the preserved prefix.
 The placeholder IDs at residual positions require the saved embedding overrides.
 
 For subsequent compactions, set `previous` to the old handle, keep the prefix
-identical, and send only newly removed history. Qwen re-encodes the previous
-summary and memory with that history, conditioned on the new summary. GLM keeps
-the previous memory frontier, encodes the new history, and merges nodes when
-needed. Each compaction creates a new immutable handle, so branches can keep
+identical, and send only newly removed history. Both summary-conditioned modules re-encode
+the previous summary and memory with that history, conditioned on the new
+summary. The legacy GLM encoder retains a memory frontier and merges nodes
+when needed. Each compaction creates a new immutable handle, so branches can keep
 different checkpoints.
 
 Qwen also accepts `branches: ["rm_…"]` to fold completed sub-agent memories into

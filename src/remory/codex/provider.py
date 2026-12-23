@@ -13,7 +13,7 @@ import httpx
 
 from ..adapters.harness import ChatTemplate, GlmChatTemplate
 from ..client import Client
-from ..types import digest
+from ..types import GLM_CONCAT, digest, is_glm
 from . import handoff
 from .protocol import content_text, messages_from_wire, parse_output, sse, tools_from_wire
 
@@ -78,7 +78,7 @@ class Provider:
         self.transport = transport
         self.online = online_control
         self.config = info['config']
-        self.glm = self.config.get('schema') == 'remory_glm53_local_evaluation_v1'
+        self.glm = is_glm(self.config)
         self._lock = threading.RLock()
         self._locks = {}
         self._closed = False
@@ -306,7 +306,8 @@ class Provider:
         if not messages and previous is None and not branches:
             raise ValueError('There is no history to compact')
         prefix_ids, history_ids = codec.split(prefix, messages)
-        contract = self.config.get('summary_contract', {})
+        glm_concat = self.config.get('schema') == GLM_CONCAT
+        contract = self.config['token_contract'] if glm_concat else self.config.get('summary_contract', {})
         suffix = contract.get('generation_suffix_ids')
         summary_messages = messages
         if branches:
@@ -340,6 +341,8 @@ class Provider:
         limit = min(contract.get('max_summary_tokens', 4096), self.max_new_tokens)
         if concat:
             sampling.update(temperature=0.25, repetition_penalty=1.03)
+        if concat or glm_concat:
+            # The compacted turn needs both the summary and its residual rows.
             window = self.info['context_limit'] - len(prefix_ids)
             restored = previous['receipt']['memory_tokens'] if previous else 0
             frame = len(contract['student_summary_before_ids']) + len(contract['student_summary_after_ids'])
@@ -352,9 +355,12 @@ class Provider:
         reason = reason.get('type') if isinstance(reason, dict) else reason
         if reason != 'stop':
             raise RuntimeError('Summary did not complete; the original context is retained')
-        summary = result['text'].split('</think>')[-1]
-        for end in ['<|im_end|>', '<|endoftext|>', '[eop]']:
-            summary = summary.removesuffix(end).rstrip()
+        if glm_concat:
+            summary = codec.final_text(result['text'])
+        else:
+            summary = result['text'].split('</think>')[-1]
+            for end in ['<|im_end|>', '<|endoftext|>', '[eop]']:
+                summary = summary.removesuffix(end).rstrip()
         if not summary.strip():
             raise RuntimeError('Summary is empty; the original context is retained')
         if concat and schema:

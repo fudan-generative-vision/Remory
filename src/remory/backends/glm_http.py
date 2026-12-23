@@ -75,6 +75,10 @@ class GlmSGLangHTTPBackend(SGLangHTTPBackend):
                 p.update(memory_id=payload["memory_id"], source_span=payload["source_span"],
                     source_input_ids_sha256=hashlib.sha256(json.dumps(
                         list(source.input_ids), separators=(",", ":")).encode()).hexdigest())
+                if self.contract.summary_concat:
+                    p["operation"] = payload["operation"]
+                    if "queries" in payload:
+                        p["queries"] = payload["queries"]
             request["sampling_params"] = {**sampling, "custom_params": {"glm53_memory": p}}
             request["cache_salt"] = "glm53-" + p["mode"] + "-" + key
         return request
@@ -100,6 +104,29 @@ class GlmSGLangHTTPBackend(SGLangHTTPBackend):
         return self._send(self.build_request(source, sampling, payload))
 
     def encode(self, source, *, start, end, operation, summary=None, input_depth=0, block_depths=()):
+        if self.contract.summary_concat:
+            if operation not in {"summary", "writeback"} or not 0 < start < end == len(source.input_ids):
+                raise ValueError("GLM requires a complete prefix and causal input")
+            if operation == "summary":
+                if summary is not None or source.memory_positions or end - start > self.contract.memory_budget:
+                    raise ValueError("invalid summary input")
+                return self._encode_rows(source, start, end, end - start, operation)
+            if summary is None or any(p < start for p in source.memory_positions):
+                raise ValueError("writeback requires summary states and an intact prefix")
+            x = torch.as_tensor(summary, dtype=torch.bfloat16, device="cpu")
+            if (x.ndim != 2 or x.size(1) != self.contract.hidden_size
+                    or not 0 < x.size(0) <= self.contract.memory_budget or not torch.isfinite(x).all()):
+                raise ValueError("invalid GLM summary states")
+            # Reuse the private binary transport, keeping hidden states out of JSON.
+            ident = uuid.uuid4().hex
+            path = self.cache / (ident + ".pt")
+            try:
+                torch.save({"abi": ABI, "memory_id": ident, "compressor_sha256": self.weights_sha256,
+                            "embeddings": x.contiguous()}, path)
+                queries = dict(memory_id=ident, sha256=file_sha256(path), rows=len(x))
+                return self._encode_rows(source, start, end, len(x), operation, queries)
+            finally:
+                path.unlink(missing_ok=True)
         if operation not in {"leaves", "parent"} or not 0 <= start < end == len(source.input_ids):
             raise ValueError("invalid GLM memory source span")
         if summary is not None:
@@ -107,13 +134,23 @@ class GlmSGLangHTTPBackend(SGLangHTTPBackend):
         if operation == "parent" and (end - start != self.contract.block_tokens
                 or source.memory_positions != tuple(range(start, end))):
             raise ValueError("GLM parent encoding requires exactly one block of child memory")
-        key = uuid.uuid4().hex
-        body = self.build_request(source, {"temperature": 0.0, "max_new_tokens": 1},
-            {"mode": "encode", "memory_id": key, "source_span": [start, end]})
-        self._send(body)
-        receipt = json.loads((self.cache / (key + ".json")).read_text())
         rows = ((end - start + self.contract.block_tokens - 1) // self.contract.block_tokens
                 * (self.contract.block_tokens // self.contract.ratio))
+        return self._encode_rows(source, start, end, rows, operation)
+
+    def _encode_rows(self, source, start, end, rows, operation, queries=None):
+        key = uuid.uuid4().hex
+        payload = {"mode": "encode", "memory_id": key, "source_span": [start, end],
+                   "operation": operation}
+        if queries is not None:
+            payload["queries"] = queries
+        body = self.build_request(source, {"temperature": 0.0, "max_new_tokens": 1}, payload)
+        self._send(body)
+        receipt = json.loads((self.cache / (key + ".json")).read_text())
+        if self.contract.summary_concat and (receipt.get("operation") != operation or
+                receipt.get("source_span") != [start, end] or
+                receipt.get("feature_view") != "final_causal_hidden_states"):
+            raise RuntimeError("GLM returned a different feature view or source span")
         if (receipt.get("request_id") != body["rid"] or receipt.get("slots") != rows
                 or receipt.get("compressor_sha256") != self.weights_sha256
                 or not receipt.get("complete") or not receipt.get("memory_built")):

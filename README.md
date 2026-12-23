@@ -14,6 +14,10 @@ it, helping the frozen model continue its work across compactions.
 
 ## News
 
+- **2026-12-23** — GLM-5.3-Flash now uses [dense REMORY step 3343](https://huggingface.co/fudan-generative-ai/GLM-5.3-Flash-REMORY-1.24B/tree/777487b8254f9fc058aa07af75c6543ef2570958).
+  The frozen reader supplies 4,096-dimensional states to five dense layers.
+  [GLM deployment](docs/deployment.md#glm-53-flash).
+
 - **2026-12-23** — The default Qwen runtime now uses
   [REMORY step 1387](https://huggingface.co/fudan-generative-ai/Qwen3.8-27B-REMORY-1.9B/tree/118b85230b4dc0bcf9c86ec87eaf6cb59448351f).
   Each summary token contributes one residual embedding. The reader stays frozen.
@@ -64,11 +68,13 @@ The runtime writes a fresh set of rows conditioned on the new summary.
 | Base model | Memory checkpoint | Deployment |
 | --- | --- | --- |
 | Qwen3.8-27B | [Qwen3.8-27B-REMORY-1.9B](https://huggingface.co/fudan-generative-ai/Qwen3.8-27B-REMORY-1.9B) | [SGLang](docs/deployment.md#launch), [Transformers](docs/deployment.md#transformers) |
-| GLM-5.3-Flash | [GLM-5.3-Flash-REMORY-1.24B](https://huggingface.co/mocoV3/GLM-5.3-Flash-REMORY-1.24B) | [SGLang](docs/deployment.md#glm-53-flash) |
+| GLM-5.3-Flash | [REMORY 1.01B · step 3343](https://huggingface.co/fudan-generative-ai/GLM-5.3-Flash-REMORY-1.24B) | [SGLang](docs/deployment.md#glm-53-flash) |
 
-The GLM release is the 1.24B checkpoint used in local evaluations, distinct from
-the 1.502B encoder described in the paper. Both models use the same pinned SGLang
-version and launcher. The quick start below uses Qwen.
+For GLM, the [five-layer module](src/remory/models/glm_summary_concat.py)
+returns one 4,096-dimensional residual embedding per summary token. Older
+experiments used the [legacy 1.24B checkpoint](https://huggingface.co/fudan-generative-ai/GLM-5.3-Flash-REMORY-1.24B/tree/0156850bef757c1e90274d5d005dbf1967702421).
+Both model families share the same SGLang revision and launcher. The quick
+start below uses Qwen.
 
 ## Quick Start
 

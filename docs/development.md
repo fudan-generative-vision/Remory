@@ -26,9 +26,12 @@ server. Normal answers, summaries, and residual encoding use `/generate`.
 The Qwen [hook](../src/remory/backends/sglang_hook.py) reads final normalized states
 with a complete prefill and returns packed memory rows. It disables shared
 prefix caching and uses one active request.
-The GLM [hook](../src/remory/backends/glm_hook.py) captures mHC attention inputs
-across prefill chunks, scatters memory at absolute input positions, and confirms
-consumption after the complete prefill. Its internal binary cache is separate
+The GLM [hook](../src/remory/backends/glm_hook.py) collects final normalized
+states before the logits processor selects output positions. Rank zero joins
+prefill chunks and runs the five-layer module. The legacy encoder captures
+mHC attention inputs instead. Each rank scatters residuals at absolute input
+positions and confirms consumption after the complete prefill. The GLM
+adapter keeps its binary cache separate
 from the durable, session-bound SQLite store. Each request has a unique cache
 salt. Both paths disable CUDA graphs and overlapping schedules.
 
@@ -103,7 +106,15 @@ GPU with a 32K context setting and short inputs. It does not measure full-contex
 behavior or the 2 × 80 GB deployment budget. Sub-agent folding and deduplication
 are covered by the engine and provider tests.
 
-The released 1.24B GLM encoder produced bitwise-identical CUDA outputs to the
+GLM step 3343 matched the training module exactly on CPU in FP32 and BF16
+for (history, summary) lengths (5, 1), (64, 8), (137, 17) and (1025, 33).
+The [adapter test](../tests/test_glm_summary_concat.py) uses a simulated GLM
+reader to check chunked prefill, two compactions and continuation. With the
+released weights and synthetic reader states, both the 11-row and 19-row
+outputs were restored bit for bit in BF16. These checks do not measure
+end-to-end performance with the 320B reader.
+
+The legacy 1.24B GLM encoder produced bitwise-identical CUDA outputs to the
 local evaluation encoder for 37-token and 1,024-token source blocks. Eight
 reference tests also passed for mHC feature capture, chunked memory injection,
 request alignment, and vision-prefix validation. The full 320B GLM actor has

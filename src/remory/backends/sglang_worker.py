@@ -10,6 +10,7 @@ def engine_settings(settings):
     if type(tp_size) is not int or tp_size < 1:
         raise ValueError("tensor parallel size must be a positive integer")
     if settings.get("model_family") == "glm":
+        concat = settings.get("summary_concat", False)
         return dict(
             model_path=settings["actor"], served_model_name="GLM-5.3-Flash",
             base_gpu_id=settings["gpu"], tp_size=tp_size, ep_size=tp_size,
@@ -26,8 +27,10 @@ def engine_settings(settings):
                 "hook_factory": "remory.backends.glm_hook:make_attestation_hook",
                 "config": {"checkpoint": settings["checkpoint"],
                     "compressor_sha256": settings["weights_sha256"],
-                    "feature_view": "decoder_block_attn_hc_collapsed_input",
-                    "target_layer_ids": [0, 11, 22, 33, 44], "abi": "glm53_stage2_memory_v1"}}],
+                    "feature_view": ("final_causal_hidden_states" if concat else
+                                     "decoder_block_attn_hc_collapsed_input"),
+                    "target_layer_ids": [] if concat else [0, 11, 22, 33, 44],
+                    "abi": "glm53_stage2_memory_v1"}}],
             watchdog_timeout=1200, log_level="warning",
         )
     return dict(

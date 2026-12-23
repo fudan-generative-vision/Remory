@@ -1,8 +1,8 @@
 """GLM feature capture and soft-memory injection for the pinned SGLang runtime.
 
 Isolated inference adapter; no legacy Qwen residual modules/ABI are reused.
-Requires eager, non-overlap TP serving. Source capture is explicitly the
-learned attn_hc collapsed INPUT, before the block's attention RMSNorm.
+Requires eager, non-overlap TP serving. The new encoder reads final causal states.
+Legacy checkpoints read collapsed attention inputs.
 """
 from __future__ import annotations
 
@@ -17,7 +17,10 @@ from collections import OrderedDict
 import torch
 from torch.nn import functional as F
 
+from ..types import GLM_CONCAT
+
 ABI = 'glm53_stage2_memory_v1'
+FINAL_VIEW = 'final_causal_hidden_states'
 FEATURE_VIEW = 'decoder_block_attn_hc_collapsed_input'
 UUID_RE = re.compile(r'^[a-f0-9]{32}$')
 _LIVE_ADAPTER = None
@@ -114,22 +117,30 @@ class Glm53MemoryAdapter:
         checkpoint = Path(os.environ['GLM53_COMPRESSOR_CHECKPOINT']).resolve()
         self.config = json.loads((checkpoint / 'config.json').read_text())
         manifest = json.loads((checkpoint / 'manifest.json').read_text())
-        if self.config['schema'] != 'remory_glm53_local_evaluation_v1' or self.config['feature_view'] != FEATURE_VIEW:
-            raise ValueError('unsupported GLM evaluation checkpoint')
+        self.concat = self.config['schema'] == GLM_CONCAT
+        self.feature_view = FINAL_VIEW if self.concat else FEATURE_VIEW
+        if (self.config['schema'] not in (GLM_CONCAT, 'remory_glm53_local_evaluation_v1')
+                or self.config['feature_view'] != self.feature_view):
+            raise ValueError('unsupported GLM checkpoint')
         self.checkpoint_sha256 = manifest['safetensors_sha256']
         from ..models.load import load_compressor
         cc = self.config['compressor']
-        self.layers = tuple(cc['target_layer_ids'])
-        if self.layers != (0, 11, 22, 33, 44) or cc['target_hidden_size'] != 4096:
+        self.layers = tuple(cc.get('target_layer_ids', []))
+        if self.layers != (() if self.concat else (0, 11, 22, 33, 44)) or cc['target_hidden_size'] != 4096:
             raise ValueError('unexpected GLM Compressor layer geometry')
         self.device = model.model.embed_tokens.weight.device
-        self.compressor, _ = load_compressor(checkpoint, device=self.device, dtype=torch.bfloat16)
         self.rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        # Final states are replicated by TP. Only the rank writing the result
+        # needs a copy of the summary-concat module.
+        if not self.concat or self.rank == 0:
+            self.compressor, _ = load_compressor(checkpoint, device=self.device, dtype=torch.bfloat16)
         self.active, self.chunk_features = [], {}
         self.encodes, self.recovers = {}, {}
         self.memory_cache = OrderedDict()
         _LIVE_ADAPTER = self
         self.hooks = [model.model.embed_tokens.register_forward_hook(self._embed_hook)]
+        if self.concat:
+            self.hooks.append(model.logits_processor.register_forward_pre_hook(self._capture_final))
         for index in self.layers:
             layer = model.model.layers[index]
             def capture(module, args, *, index=index):
@@ -147,14 +158,25 @@ class Glm53MemoryAdapter:
             self.hooks.append(layer.register_forward_pre_hook(capture))
         if self.rank == 0:
             atomic_json(self.root / f'server-{os.environ.get("GLM53_SERVER_ID", "unknown")}.json',
-                {'abi': ABI, 'pid': os.getpid(), 'feature_view': FEATURE_VIEW,
+                {'abi': ABI, 'pid': os.getpid(), 'feature_view': self.feature_view,
                  'target_layer_ids': list(self.layers), 'compressor_sha256': self.checkpoint_sha256,
                  'source_global_step': self.config['source_global_step'], 'ready': True,
                  'adapter_source_sha256': ADAPTER_SOURCE_SHA256,
                  'created_at_unix': time.time(),
-                 'capabilities': ['exact_attn_hc_input_capture', 'chunked_source_encode',
+                 'capabilities': ['final_state_capture' if self.concat else 'exact_attn_hc_input_capture',
+                                  'chunked_source_encode',
                                   'binary_soft_memory_scatter', 'consumption_receipts'],
                  'request_capabilities': ['glm53_stage2_memory_request_isolation_v1']})
+
+    def _capture_final(self, module, args):
+        # The pinned GLM model passes the normalized states to LogitsProcessor
+        # before the processor selects the last token of each prefill.
+        if self.rank or not any(x['payload']['mode'] == 'encode' for x in self.active):
+            return
+        states = args[1]
+        if states.shape != (sum(x['extend_len'] for x in self.active_all), 4096):
+            raise RuntimeError('GLM final states are not aligned with prefill tokens')
+        self.chunk_features['final'] = states.detach()
 
     def begin(self, batch):
         self.active, self.active_all, self.chunk_features = [], [], {}
@@ -201,6 +223,22 @@ class Glm53MemoryAdapter:
                 span = payload.get('source_span')
                 if not isinstance(span, list) or len(span) != 2 or any(type(n) is not int for n in span) or not 0 < span[0] < span[1] == input_tokens:
                     raise ValueError('encode requires exact post-prefix source span ending at input end')
+                op = payload.get('operation')
+                if self.concat:
+                    limit = self.config['token_contract']['max_summary_tokens']
+                    if op == 'summary':
+                        if payload.get('memories') or payload.get('queries') or span[1] - span[0] > limit:
+                            raise ValueError('invalid GLM summary input')
+                    elif op == 'writeback':
+                        q = payload.get('queries')
+                        if (not isinstance(q, dict) or type(q.get('rows')) is not int
+                                or not 0 < q['rows'] <= limit):
+                            raise ValueError('invalid GLM writeback queries')
+                        validated_id(q.get('memory_id'))
+                    else:
+                        raise ValueError('missing GLM summary-concat operation')
+                elif op is not None or payload.get('queries'):
+                    raise ValueError('legacy GLM checkpoint cannot encode summary queries')
             memories = payload.get('memories', [])
             used = set()
             for memory in memories:
@@ -214,6 +252,8 @@ class Glm53MemoryAdapter:
                 if type(memory_offset) is not int or memory_offset < 0 or type(memory_length) is not int or memory_length <= 0 or memory_length != len(positions):
                     raise ValueError('invalid memory slice offset/length')
                 used.update(positions)
+            if payload['mode'] == 'encode' and self.concat and any(i < span[0] for i in used):
+                raise ValueError('GLM prefix must not contain residuals')
             if payload['mode'] == 'recover' and not used:
                 raise ValueError('recover requires nonzero memory slots')
             self.active.append({**item, 'payload': payload})
@@ -274,12 +314,32 @@ class Glm53MemoryAdapter:
             raise RuntimeError('Compressor slot geometry differs from Stage-2 training')
         return out.embeddings[0].detach().cpu()
 
+    def _writeback(self, payload, chunks):
+        # Full attention is evaluated once over the concatenated causal chunks.
+        # Only TP rank 0 writes the result. All ranks scatter restored memory.
+        hidden = torch.cat(chunks).to(torch.bfloat16)
+        chunks.clear()
+        if payload['operation'] == 'summary':
+            result = hidden
+        else:
+            desc = payload['queries']
+            queries = self._memory(desc)
+            self.memory_cache.pop(desc['memory_id'], None)
+            if len(queries) != desc['rows']:
+                raise ValueError('GLM query count differs from the summary length')
+            result = self.compressor(queries[None].to(self.device), hidden[None].to(self.device))[0].cpu()
+            if result.shape != queries.shape:
+                raise RuntimeError('GLM writeback requires one row per summary token')
+        if not torch.isfinite(result).all():
+            raise RuntimeError('nonfinite GLM summary or residual states')
+        return result.contiguous()
+
     def finish(self):
         for item in self.active:
             p = item['payload']
             final = item['prefix'] + item['extend_len'] == p['input_tokens']
-            if p['mode'] == 'encode':
-                if set(self.chunk_features) != set(self.layers):
+            if p['mode'] == 'encode' and (not self.concat or self.rank == 0):
+                if not self.concat and set(self.chunk_features) != set(self.layers):
                     raise RuntimeError('missing exact GLM source capture layers')
                 start, stop = p['source_span']
                 left, right = max(start, item['prefix']), min(stop, item['prefix'] + item['extend_len'])
@@ -288,39 +348,47 @@ class Glm53MemoryAdapter:
                     if left != state['next']:
                         raise RuntimeError('encode source gap/replay; unique cache salt and full causal capture required')
                     a, b = item['offset'] + left - item['prefix'], item['offset'] + right - item['prefix']
-                    features = torch.cat([self.chunk_features[k][a:b] for k in self.layers], dim=-1).detach().cpu()
                     state['next'] = right
-                    if state['pending'] is not None:
-                        features = torch.cat((state['pending'], features))
-                    whole = features.shape[0] // 1024
-                    for block in range(whole):
-                        state['outputs'].append(self._compress(features[block * 1024:(block + 1) * 1024], 1024))
-                    tail = features[whole * 1024:]
-                    state['pending'] = tail.clone() if tail.shape[0] else None
+                    if self.concat:
+                        state['outputs'].append(self.chunk_features['final'][a:b].to('cpu', copy=True))
+                    else:
+                        features = torch.cat([self.chunk_features[k][a:b] for k in self.layers], dim=-1).detach().cpu()
+                        if state['pending'] is not None:
+                            features = torch.cat((state['pending'], features))
+                        whole = features.shape[0] // 1024
+                        for block in range(whole):
+                            state['outputs'].append(self._compress(features[block * 1024:(block + 1) * 1024], 1024))
+                        tail = features[whole * 1024:]
+                        state['pending'] = tail.clone() if tail.shape[0] else None
                 if final:
                     if state['next'] != stop:
                         raise RuntimeError('encode never observed the complete source')
-                    if state['pending'] is not None:
-                        state['outputs'].append(self._compress(state['pending'], state['pending'].shape[0]))
-                    memory = torch.cat(state['outputs'])
-                    if self.rank == 0:
-                        key = p['memory_id']
-                        path = self.root / (key + '.pt')
-                        if path.exists():
-                            raise FileExistsError('memory UUID already committed')
-                        temporary = self.root / ('.' + key + '.pt.tmp')
-                        torch.save({'abi': ABI, 'memory_id': key, 'embeddings': memory,
-                                    'compressor_sha256': self.checkpoint_sha256}, temporary)
-                        os.replace(temporary, path)
-                        atomic_json(self.root / (key + '.json'), {
-                            'abi': ABI, 'mode': 'encode', 'request_id': p['request_id'],
-                            'memory_id': key, 'path': str(path), 'sha256': file_sha256(path),
-                            'slots': memory.shape[0], 'hidden_size': 4096, 'dtype': 'bfloat16',
-                            'source_span': p['source_span'], 'input_tokens': p['input_tokens'],
-                            'source_input_ids_sha256': p.get('source_input_ids_sha256'),
-                            'target_layer_ids': list(self.layers), 'feature_view': FEATURE_VIEW,
-                            'compressor_sha256': self.checkpoint_sha256, 'source_global_step': self.config['source_global_step'],
-                            'memory_built': True, 'complete': True, 'seconds': time.time() - state['created']})
+                    if self.concat:
+                        memory = self._writeback(p, state['outputs'])
+                    else:
+                        if state['pending'] is not None:
+                            state['outputs'].append(self._compress(state['pending'], state['pending'].shape[0]))
+                        memory = torch.cat(state['outputs'])
+                if final and self.rank == 0:
+                    key = p['memory_id']
+                    path = self.root / (key + '.pt')
+                    if path.exists():
+                        raise FileExistsError('memory UUID already committed')
+                    temporary = self.root / ('.' + key + '.pt.tmp')
+                    torch.save({'abi': ABI, 'memory_id': key, 'embeddings': memory,
+                                'compressor_sha256': self.checkpoint_sha256}, temporary)
+                    os.replace(temporary, path)
+                    atomic_json(self.root / (key + '.json'), {
+                        'abi': ABI, 'mode': 'encode', 'request_id': p['request_id'],
+                        'memory_id': key, 'path': str(path), 'sha256': file_sha256(path),
+                        'slots': memory.shape[0], 'hidden_size': 4096, 'dtype': 'bfloat16',
+                        'source_span': p['source_span'], 'input_tokens': p['input_tokens'],
+                        'source_input_ids_sha256': p.get('source_input_ids_sha256'),
+                        'target_layer_ids': list(self.layers), 'feature_view': self.feature_view,
+                        'operation': p.get('operation'),
+                        'compressor_sha256': self.checkpoint_sha256, 'source_global_step': self.config['source_global_step'],
+                        'memory_built': True, 'complete': True, 'seconds': time.time() - state['created']})
+                if final:
                     del self.encodes[p['request_id']]
             if final:
                 record = self.recovers.pop(p['request_id'], {'positions': set()})
@@ -352,6 +420,12 @@ def install_adapter(cls):
             result = original(self, input_ids, positions, forward_batch, *args, **kwargs)
             adapter.finish()
             return result
+        except Exception:
+            for item in adapter.active:
+                key = item['payload']['request_id']
+                adapter.encodes.pop(key, None)
+                adapter.recovers.pop(key, None)
+            raise
         finally:
             adapter.active, adapter.chunk_features = [], {}
     cls.forward = forward
@@ -359,13 +433,15 @@ def install_adapter(cls):
 
 def make_attestation_hook(config):
     expected = {'checkpoint', 'compressor_sha256', 'feature_view', 'target_layer_ids', 'abi'}
-    if set(config) != expected or config['abi'] != ABI or config['feature_view'] != FEATURE_VIEW:
+    if set(config) != expected or config['abi'] != ABI or config['feature_view'] not in {FEATURE_VIEW, FINAL_VIEW}:
         raise ValueError('GLM hook attestation declaration is malformed')
     if str(Path(config['checkpoint']).resolve()) != str(Path(os.environ['GLM53_COMPRESSOR_CHECKPOINT']).resolve()):
         raise ValueError('hook declaration does not match loaded checkpoint')
     def verify(module, args, output):
         adapter = _LIVE_ADAPTER
-        if adapter is None or adapter.checkpoint_sha256 != config['compressor_sha256'] or list(adapter.layers) != config['target_layer_ids']:
+        if (adapter is None or adapter.checkpoint_sha256 != config['compressor_sha256']
+                or adapter.feature_view != config['feature_view']
+                or list(adapter.layers) != config['target_layer_ids']):
             raise RuntimeError('declared GLM feature hook is not active with the required weights')
         return output
     return verify

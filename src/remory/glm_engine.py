@@ -1,4 +1,4 @@
-"""GLM compaction: retain the old frontier and encode only newly removed history."""
+"""GLM compaction for both summary-concat and legacy frontier checkpoints."""
 import numpy as np
 
 from .engine import Remory
@@ -6,7 +6,12 @@ from .types import Prepared, digest, token_ids
 
 
 class GlmRemory(Remory):
-    def compact(self, *, owner, prefix_ids, history_ids, summary_ids, previous=None):
+    def compact(self, *, owner, prefix_ids, history_ids, summary_ids, previous=None, branches=()):
+        if self.contract.summary_concat:
+            return super().compact(owner=owner, prefix_ids=prefix_ids, history_ids=history_ids,
+                                   summary_ids=summary_ids, previous=previous, branches=branches)
+        if branches:
+            raise ValueError("Legacy GLM checkpoints cannot fold branch memory")
         self.store._key(owner)
         prefix = token_ids(prefix_ids, "prefix_ids")
         history = token_ids(history_ids, "history_ids", empty=previous is not None)

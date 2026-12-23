@@ -116,16 +116,20 @@ memory belongs to the checkpoint that created it.
 
 ### GLM-5.3-Flash
 
-Use the same environment and launcher, with the GLM model and memory checkpoint:
+Step 3343 contains 1,006,833,669 parameters in five dense layers.
+The repository ID retains the 1.24B suffix for compatibility. Both the current
+and former `mocoV3` IDs resolve to [revision 777487b8](https://huggingface.co/fudan-generative-ai/GLM-5.3-Flash-REMORY-1.24B/tree/777487b8254f9fc058aa07af75c6543ef2570958).
+Use the pinned GLM reader and a fresh store for new sessions. Preserve the old
+store and its runtime for existing handles.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 python -m remory.launch_server \
     --model-path zai-org/GLM-5.3-Flash \
-    --remory-checkpoint mocoV3/GLM-5.3-Flash-REMORY-1.24B \
-    --tp 2 --host 127.0.0.1 --port 8421
+    --remory-checkpoint fudan-generative-ai/GLM-5.3-Flash-REMORY-1.24B \
+    --store ./glm-3343/memory.sqlite --tp 2 --host 127.0.0.1 --port 8421
 ```
 
-The local evaluation used one FP8 GLM replica across **2 × 275,040 MiB L20D GPUs**
+The earlier 1.24B evaluation ran FP8 GLM across **2 × 275,040 MiB L20D GPUs**
 with tensor and expert parallelism. The Qwen requirement of 2 × 80 GB does not
 apply to GLM's 320B base model. Adjust `--tp` to your hardware; the minimum GPU
 count on 80 GB cards has not been measured. Allow at least 400 GB of disk for GLM.
@@ -135,7 +139,7 @@ Run the same generate → compact → continue example:
 ```bash
 python examples/quickstart.py \
     --model-path zai-org/GLM-5.3-Flash \
-    --remory-checkpoint mocoV3/GLM-5.3-Flash-REMORY-1.24B
+    --remory-checkpoint fudan-generative-ai/GLM-5.3-Flash-REMORY-1.24B
 ```
 
 Generation and residual encoding both use the native SGLang `/generate` route;
@@ -143,11 +147,17 @@ Generation and residual encoding both use the native SGLang `/generate` route;
 `GlmChatTemplate` with `Harness` when adapting Codex. It keeps GLM's native chat
 format and removes completed reasoning from the summary.
 
-The 1.24B checkpoint captures the collapsed attention inputs of GLM blocks
-0/11/22/33/44 and emits 64 soft tokens per 1,024 history tokens. Subsequent
-compactions preserve the old memory frontier, encode newly removed history, and
-merge adjacent nodes as needed to stay within 4,096 soft tokens. The summary is
-passed to the actor alongside memory; this encoder does not read the summary.
+The frozen model encodes the summary and history separately with the same
+prefix. The [memory module](../src/remory/models/glm_summary_concat.py)
+reads the final normalized states across all prefill chunks. A summary of
+*S* body tokens yields *S* residual rows of width 4,096. Reserve 2*S* positions
+plus framing, prefix and continuation. On the next compaction, the restored
+summary and residuals enter the history alongside new turns.
+
+For the [legacy checkpoint](https://huggingface.co/fudan-generative-ai/GLM-5.3-Flash-REMORY-1.24B/tree/0156850bef757c1e90274d5d005dbf1967702421),
+pass the local snapshot directory to both commands. Its encoder reads
+intermediate states of blocks 0/11/22/33/44 and produces 64 soft tokens per
+1,024 history tokens.
 
 The runtime preserves the local evaluation's chunked prefill and eager execution.
 It uses one active request per replica. The local evaluation set a 128K context

@@ -6,24 +6,24 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file
 
+from ..types import GLM_CONCAT, is_glm as is_glm
 from .compressor import SummaryResidualCompressor
 from .layers import build_qwen36_27b_dflash_config
 
 WEIGHTS = "fudan-generative-ai/Qwen3.8-27B-REMORY-1.9B"
 QWEN_ALIAS = "mocoV3/Qwen3.8-27B-REMORY-1.9B"
 REVISION = "118b85230b4dc0bcf9c86ec87eaf6cb59448351f"
-GLM_WEIGHTS = "mocoV3/GLM-5.3-Flash-REMORY-1.24B"
-GLM_REVISION = "532390e5b72f5eddf7edec60afa26138aff009ef"
-
-
-def is_glm(config):
-    return config.get("schema") == "remory_glm53_local_evaluation_v1"
+GLM_WEIGHTS = "fudan-generative-ai/GLM-5.3-Flash-REMORY-1.24B"
+GLM_ALIAS = "mocoV3/GLM-5.3-Flash-REMORY-1.24B"
+GLM_REVISION = "777487b8254f9fc058aa07af75c6543ef2570958"
 
 
 def resolve_checkpoint(checkpoint: str = WEIGHTS, *, revision=None):
     path = Path(checkpoint)
     if not path.is_dir():
         from huggingface_hub import snapshot_download
+        if checkpoint == GLM_ALIAS:
+            checkpoint = GLM_WEIGHTS
         revision = revision or {WEIGHTS: REVISION, QWEN_ALIAS: REVISION, GLM_WEIGHTS: GLM_REVISION}.get(checkpoint)
         path = Path(snapshot_download(checkpoint, revision=revision,
                                      allow_patterns=["config.json", "manifest.json", "model.safetensors"]))
@@ -55,9 +55,13 @@ def load_compressor(checkpoint: str = WEIGHTS, *, revision=None, device="cpu", d
     if checksum != manifest["safetensors_sha256"]:
         raise ValueError("checkpoint weights checksum mismatch")
     c = config["compressor"]
-    if config.get("schema") == "remory_summary_concat_v1":
-        from .summary_concat import build_writeback
-        model = build_writeback(config)
+    if config.get("schema") in {"remory_summary_concat_v1", GLM_CONCAT}:
+        if is_glm(config):
+            from .glm_summary_concat import build_glm_writeback
+            model = build_glm_writeback(config)
+        else:
+            from .summary_concat import build_writeback
+            model = build_writeback(config)
         model.load_state_dict(load_file(str(path / "model.safetensors")), strict=True, assign=True)
         return model.to(device=device, dtype=dtype or torch.float32).requires_grad_(False).eval(), config
     if is_glm(config):

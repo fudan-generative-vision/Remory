@@ -9,6 +9,13 @@ from typing import Any, Protocol, Sequence
 import numpy as np
 
 
+GLM_CONCAT = "remory_glm53_summary_concat_v1"
+
+
+def is_glm(config):
+    return config.get("schema") in {"remory_glm53_local_evaluation_v1", GLM_CONCAT}
+
+
 def token_ids(values: Sequence[int], name: str, *, empty: bool = False) -> tuple[int, ...]:
     if not isinstance(values, (list, tuple)) or (not values and not empty):
         raise ValueError(f"{name} must be a {'possibly empty' if empty else 'nonempty'} token list")
@@ -56,8 +63,9 @@ class Contract:
 
     @classmethod
     def from_config(cls, config: dict, *, identity: str) -> Contract:
-        if config.get("schema") == "remory_summary_concat_v1":
-            c, s = config["compressor"], config["summary_contract"]
+        if config.get("schema") in {"remory_summary_concat_v1", GLM_CONCAT}:
+            c = config["compressor"]
+            s = config["token_contract" if is_glm(config) else "summary_contract"]
             # One envelope. Its closing tokens follow the residual positions.
             return cls(c["target_hidden_size"], 1, 1, s["max_summary_tokens"], 1,
                        s["end_token_id"], tuple(s["student_summary_before_ids"]), (), (),

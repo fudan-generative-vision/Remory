@@ -111,6 +111,7 @@ def launch(args):
         settings["weights_sha256"] = manifest["safetensors_sha256"]
         backend = GlmSGLangHTTPBackend(f"http://{host}:{args.port}", config, actor,
             context_limit=limit, cache_dir=cache, weights_sha256=manifest["safetensors_sha256"])
+        settings["summary_concat"] = backend.contract.summary_concat
         engine = GlmRemory(backend, MemoryStore(args.store))
     else:
         backend = SGLangHTTPBackend(f"http://{host}:{args.port}", config, actor, context_limit=limit)
